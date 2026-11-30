@@ -185,8 +185,14 @@ logs also print each pod's node and rack.
 | `cpus` / `cpu` | `resources.limits.cpu` |
 | `memory` | `resources.limits.memory`; docker units `b/k/m/g/t` are converted |
 
-When `cpus` or `memory` is not set, limits are computed per card:
-`ZW-M890P` uses 31 cores and 256Gi; `OAM-810E` and `ZW-810E` both use 11 cores and 112Gi.
+When `cpus` or `memory` is not set, limits are computed per card and then capped:
+`ZW-M890P` uses 31 cores and 256Gi (memory capped at 2048Gi), while `OAM-810E`
+(including `ZW-810E`) uses 11 cores and 112Gi, with memory capped at
+`min(cards * 112, 1600)Gi`. The 1600Gi cap stays below the ~1743Gi allocatable on
+the smallest 810E node (kubelet system-reserved), so a 16-card whole-node job no
+longer requests more memory than fits and deadlock gang scheduling; partial-node
+jobs (<=14 cards) are unchanged. To request more, set `container_options.memory`
+explicitly — the cap only applies to the auto-computed default.
 Without a `board-type` selector, `OAM-810E` values are used.
 The requested `board-type` value is preserved in the pod's node selector.
 
