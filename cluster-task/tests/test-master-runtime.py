@@ -1020,6 +1020,21 @@ class RealSshdTests(SimulatedClusterTests):
         self.wait_cluster(procs)
         job = self.registry_root / "job-independent-123"
         directory = job / "nodes"
+        # The final terminal phase is published by the worker's EXIT trap via an
+        # atomic rename; process exit can be observed a moment before that rename
+        # is visible. Wait for both registry records to settle on a terminal phase
+        # so the DAC exercise below reads final content rather than racing it.
+        deadline = time.time() + 10
+        while True:
+            try:
+                phases = [json.loads((directory / f"{rank}.json").read_text())["phase"]
+                          for rank in range(2)]
+            except (OSError, ValueError, KeyError):
+                phases = []
+            if len(phases) == 2 and all(p in ("done", "failed") for p in phases):
+                break
+            self.assertLess(time.time(), deadline, "registry records did not reach a terminal phase")
+            time.sleep(0.1)
         for path in (job, directory, directory / "0.json", directory / "1.json"):
             self.assertEqual((path.stat().st_uid, path.stat().st_gid), (1001, 1001))
             self.assertEqual(path.stat().st_mode & 0o777, 0o700 if path.is_dir() else 0o600)
