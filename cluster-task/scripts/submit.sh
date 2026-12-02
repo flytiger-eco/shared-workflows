@@ -11,6 +11,8 @@ if [ -z "${GITHUB_ACTION_PATH:-}" ] || [ ! -f "${GITHUB_ACTION_PATH}/action.yml"
   exit 1
 fi
 
+source "$_guard_script_dir/timeout-budget.sh"
+
 POLL_INTERVAL=30
 MANIFEST_DIR="/tmp/training-manifests"
 
@@ -45,7 +47,7 @@ MASTER_KEYS_DIR=""
 _on_exit() {
   local rc=$?
   trap - EXIT TERM INT
-  if [ "$FINAL_STATUS" = "failed" ] && [ -n "${DEADLINE:-}" ] && [ "$(date +%s)" -ge "$DEADLINE" ]; then
+  if [ "$FINAL_STATUS" = "failed" ] && budget_expired; then
     FINAL_STATUS="timeout"
     set_output "job_status" "$FINAL_STATUS"
   fi
@@ -113,6 +115,17 @@ SOURCE_PREPARE=""
 IMAGE="${INPUT_IMAGE:-}"
 NAMESPACE="${INPUT_NAMESPACE:-default}"
 TIMEOUT_MINUTES="${INPUT_TIMEOUT_MINUTES:-60}"
+INPUT_TIMEOUT_MINUTES=$TIMEOUT_MINUTES
+case "${INPUT_TIMEOUT_SCOPE:-overall}" in
+  overall) ;;
+  execution)
+    if [ "$MASTER_MULTI" = true ]; then
+      log_error "timeout_scope=execution is not supported for multi-node master mode"
+      exit 1
+    fi
+    ;;
+  *) log_error "timeout_scope must be overall or execution"; exit 1 ;;
+esac
 HOST_VOLUMES="${INPUT_HOST_VOLUMES:-}"
 EXTRA_ENV="${INPUT_EXTRA_ENV:-}"
 MASTER_PORT="${INPUT_MASTER_PORT:-29500}"
@@ -192,11 +205,13 @@ fi
 set_output "job_name" "$JOB_NAME"
 START_TIME=$(date +%s)
 DEADLINE=$(( START_TIME + TIMEOUT ))
+[ "${INPUT_TIMEOUT_SCOPE:-overall}" != execution ] || DEADLINE=0
 set_output "start_time" "$START_TIME"
 set_output "deadline" "$DEADLINE"
 
 kube_request() {
-  local remaining=$(( DEADLINE - $(date +%s) ))
+  local remaining
+  remaining=$(budget_remaining 10)
   [ "$remaining" -gt 0 ] || return 124
   [ "$remaining" -gt 10 ] && remaining=10
   # Nonzero kubectl request timeouts prevent this client's in-cluster configuration fallback.
@@ -729,7 +744,7 @@ SELECTED_RACKS="[]"
 if [ -n "$RACK_COUNT" ]; then
   write_task_record
   while true; do
-    if [ "$(date +%s)" -ge "$DEADLINE" ]; then
+    if budget_expired; then
       log_error "Timed out waiting for ${RACK_COUNT} racks with enough matching nodes"
       FINAL_STATUS="timeout"
       exit 0
@@ -758,8 +773,7 @@ if [ -n "$RACK_COUNT" ]; then
       break
     fi
     log_info "Waiting for ${RACK_COUNT} racks with enough matching nodes"
-    WAIT_SECONDS=$(( DEADLINE - $(date +%s) ))
-    [ "$WAIT_SECONDS" -gt "$POLL_INTERVAL" ] && WAIT_SECONDS=$POLL_INTERVAL
+    WAIT_SECONDS=$(budget_remaining "$POLL_INTERVAL")
     if [ "$WAIT_SECONDS" -gt 0 ]; then
       sleep "$WAIT_SECONDS" &
       WAIT_PID=$!
@@ -776,11 +790,10 @@ if [ "$SINGLE_MODE" = false ]; then
   kube_request delete svc "$JOB_NAME" -n "$NAMESPACE" --ignore-not-found=true --wait=false
   kube_request delete podgroups.scheduling.x-k8s.io "$JOB_NAME" -n "$NAMESPACE" --ignore-not-found=true --wait=false
 fi
-WAIT_SECONDS=$(( DEADLINE - $(date +%s) ))
-[ "$WAIT_SECONDS" -gt 3 ] && WAIT_SECONDS=3
+WAIT_SECONDS=$(budget_remaining 3)
 [ "$WAIT_SECONDS" -gt 0 ] && sleep "$WAIT_SECONDS"
 while true; do
-  if [ "$(date +%s)" -ge "$DEADLINE" ]; then
+  if budget_expired; then
     log_error "Previous resources did not terminate within the job timeout"
     FINAL_STATUS="timeout"
     exit 0
@@ -793,8 +806,7 @@ while true; do
     OLD_PODGROUP=$(kube_request get podgroups.scheduling.x-k8s.io "$JOB_NAME" -n "$NAMESPACE" --ignore-not-found=true -o name)
   fi
   [ -z "$OLD_PODS$OLD_SERVICE$OLD_PODGROUP" ] && break
-  WAIT_SECONDS=$(( DEADLINE - $(date +%s) ))
-  [ "$WAIT_SECONDS" -gt 3 ] && WAIT_SECONDS=3
+  WAIT_SECONDS=$(budget_remaining 3)
   [ "$WAIT_SECONDS" -gt 0 ] && sleep "$WAIT_SECONDS"
 done
 
@@ -1072,18 +1084,23 @@ if [ -z "${TASK_FILE:-}" ]; then
   write_task_record
 fi
 
-log_info "Waiting for PPU scheduling (shared job timeout: ${TIMEOUT}s)..."
+if [ "${INPUT_TIMEOUT_SCOPE:-overall}" = execution ]; then
+  log_info "Waiting for PPU scheduling (queue has no timeout; execution budget: ${TIMEOUT}s)..."
+else
+  log_info "Waiting for PPU scheduling (shared job timeout: ${TIMEOUT}s)..."
+fi
 
 while true; do
   NOW=$(date +%s)
   ELAPSED=$(( NOW - START_TIME ))
-  if [ "$NOW" -ge "$DEADLINE" ]; then
+  if budget_expired; then
     log_error "PPU scheduling timed out after ${TIMEOUT}s"
     FINAL_STATUS="timeout"
     exit 0
   fi
 
   POD_SNAPSHOT=$(kube_request get pods -n "$NAMESPACE" -l "ppu-job=$JOB_NAME" -o json)
+  budget_start_from_pods
   if [ -f "${TASK_FILE:-}" ] && printf '%s' "$POD_SNAPSHOT" | jq -e 'any(.items[]; .status.phase == "Running" or .status.phase == "Succeeded")' >/dev/null; then
     (
       flock -w 5 9 || exit 0
@@ -1124,12 +1141,11 @@ while true; do
     exit 0
   fi
 
-  log_info "${ELAPSED}s/${TIMEOUT}s - queued=$(( NNODES - SCHEDULED )) scheduled=${SCHEDULED}/${NNODES}"
+  log_info "${ELAPSED}s elapsed (timeout_scope=${INPUT_TIMEOUT_SCOPE:-overall}) - queued=$(( NNODES - SCHEDULED )) scheduled=${SCHEDULED}/${NNODES}"
   printf '%s' "$POD_SNAPSHOT" | jq -r '
     .items[] | select(any(.status.conditions[]?; .type == "PodScheduled" and .status == "True") | not) |
     "  \(.metadata.name): \([.status.conditions[]? | select(.type == "PodScheduled") | .message] | first // "waiting for scheduling")"'
-  WAIT_SECONDS=$(( DEADLINE - $(date +%s) ))
-  [ "$WAIT_SECONDS" -gt "$POLL_INTERVAL" ] && WAIT_SECONDS=$POLL_INTERVAL
+  WAIT_SECONDS=$(budget_remaining "$POLL_INTERVAL")
   if [ "$WAIT_SECONDS" -gt 0 ]; then
     sleep "$WAIT_SECONDS" &
     WAIT_PID=$!

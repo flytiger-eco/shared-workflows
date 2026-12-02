@@ -15,7 +15,7 @@ All PPU resources are requested by the worker pods it creates.
 - Automatic source staging: `$GITHUB_WORKSPACE` (plus optional artifacts) is packed and
   extracted inside the worker pod.
 - Default CPU/memory limits derived from board type and card count.
-- Separate scheduling and workload-log steps: the first waits for every pod to be scheduled; the second reports image pull/startup and streams worker-0 logs from the beginning until completion. Both share the `timeout_minutes` budget, and cleanup runs on failure or cancellation.
+- Separate scheduling and workload-log steps: the first waits for every pod to be scheduled; the second reports image pull/startup and streams worker-0 logs from the beginning until completion. By default both share the `timeout_minutes` budget. With `timeout_scope: execution`, queueing does not consume that budget: it starts at the first worker scheduling timestamp, including subsequent image startup and initialization. Cleanup runs on failure or cancellation.
 - One-line `PPU usage` notice on the run page plus a collapsed usage summary in the job log, covering queue time and occupied/execution PPU card-hours; the GitHub Job Summary is left untouched.
 - One `PPU queue` annotation emitted after the job ends, listing each pod's queue time (creation until scheduling). It is a warning with the latest scheduling failure reason when any pod queued for five minutes or more or never scheduled, and a notice otherwise. Apart from these two and errors, the action creates no run annotations.
 - Logs of failed workers are shown, one group per pod, before cleanup removes them; log reads are time-limited and a read error never overrides the job result.
@@ -103,6 +103,8 @@ Additional artifacts are copied by basename when that name is not already presen
 the workspace. Existing destinations are left unchanged, and missing paths are skipped
 with a warning.
 
+With `timeout_scope: execution`, set the caller job timeout high enough for queueing. GitHub job limits and cancellation still apply; this action cannot override them. API calls remain individually bounded, and an allocated worker cannot remain past its execution budget even if another worker is still waiting.
+
 ## Inputs
 
 | Name | Required | Default | Description |
@@ -115,7 +117,8 @@ with a warning.
 | `nnodes` | no | `0` | `0` selects one standalone pod; positive values set the gang worker count |
 | `nproc_per_node` | no | `1` | PPU cards requested per pod (`alibabacloud.com/ppu`) |
 | `namespace` | no | `default` | Kubernetes namespace |
-| `timeout_minutes` | no | `60` | Overall scheduling and execution budget; expiry reports `timeout` and triggers cleanup |
+| `timeout_minutes` | no | `60` | Budget for the selected scope; expiry reports `timeout` and triggers cleanup |
+| `timeout_scope` | no | `overall` | `overall` includes queueing; `execution` allows unbounded queueing and starts the budget at the first worker allocation (each-node or single-pod mode). Multi-node master mode currently requires `overall`. |
 | `host_volumes` | no | | `/host/a:/ctr/a,/host/b:/ctr/b`; NAS mounts are added by default |
 | `extra_env` | no | | `KEY1=VAL1,KEY2=VAL2` |
 | `master_port` | no | `29500` | Rendezvous port |

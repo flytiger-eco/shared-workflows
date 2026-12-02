@@ -438,6 +438,92 @@ class LifecycleTests(unittest.TestCase):
         budgets = [call["args"][2] for call in self.calls("timeout") if "logs" in call["args"]]
         self.assertEqual(budgets, ["27s"])
 
+    def test_execution_budget_excludes_long_queue_but_includes_startup(self):
+        pending = [pod(0)]
+        scheduled = [pod(0, scheduled=EPOCH + 183)]
+        running = [pod(0, "Running", EPOCH + 183, started=EPOCH + 213)]
+        finished = [pod(0, "Succeeded", EPOCH + 183, started=EPOCH + 213,
+                        finished=EPOCH + 233)]
+        self.configure(pending, later=[(EPOCH + 183, scheduled),
+                                       (EPOCH + 213, running), (EPOCH + 233, finished)],
+                       block_logs=True)
+        rc, submitted, text = self.run_script("submit.sh", INPUT_TIMEOUT_SCOPE="execution")
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(submitted["job_status"], "scheduled")
+        self.assertEqual(submitted["deadline"], str(EPOCH + 243))
+        self.assertIn("queue time excluded", text)
+        rc, outputs, text = self.run_script(
+            "monitor.sh", INPUT_TIMEOUT_SCOPE="execution", JOB_DEADLINE=submitted["deadline"])
+        self.assertEqual(rc, 0, text)
+        self.assert_reported(outputs, "succeeded", 1)
+        self.assertNotIn("deadline", outputs)
+
+    def test_execution_budget_bounds_allocated_container_startup(self):
+        self.configure([pod(0, scheduled=EPOCH + 180)], now=EPOCH + 210, block_logs=True)
+        rc, outputs, text = self.run_script(
+            "monitor.sh", INPUT_TIMEOUT_SCOPE="execution", JOB_DEADLINE="0")
+        self.assertEqual(rc, 0, text)
+        self.assert_reported(outputs, "timeout", 1)
+        self.assertEqual(outputs["deadline"], str(EPOCH + 240))
+
+    def test_execution_deadline_survives_submit_monitor_handoff(self):
+        running = [pod(0, "Running", EPOCH + 183, started=EPOCH + 183)]
+        self.configure([pod(0)], later=[(EPOCH + 183, running)], block_logs=True)
+        rc, submitted, text = self.run_script("submit.sh", INPUT_TIMEOUT_SCOPE="execution")
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(submitted["deadline"], str(EPOCH + 243))
+        rc, outputs, text = self.run_script(
+            "monitor.sh", INPUT_TIMEOUT_SCOPE="execution", JOB_DEADLINE=submitted["deadline"])
+        self.assertEqual(rc, 0, text)
+        self.assert_reported(outputs, "timeout", 1)
+        self.assertNotIn("deadline", outputs)  # Existing deadline is never restarted.
+        self.assertGreaterEqual(int(outputs["duration_seconds"]), 243)
+        self.assertLess(int(outputs["duration_seconds"]), 263)
+
+    def test_execution_budget_still_times_out_a_running_worker(self):
+        self.configure([pod(0, "Running", EPOCH + 180, started=EPOCH + 200)],
+                       now=EPOCH + 210, block_logs=True)
+        rc, outputs, text = self.run_script(
+            "monitor.sh", INPUT_TIMEOUT_SCOPE="execution", JOB_DEADLINE="0")
+        self.assertEqual(rc, 0, text)
+        self.assert_reported(outputs, "timeout", 1)
+        self.assertEqual(outputs["deadline"], str(EPOCH + 240))
+        self.assertGreaterEqual(int(outputs["duration_seconds"]), 240)
+        self.assertLess(int(outputs["duration_seconds"]), 260)
+
+    def test_execution_budget_uses_actual_finish_time_after_long_queue(self):
+        for finished, expected in ((239, "succeeded"), (240, "succeeded"), (241, "timeout")):
+            with self.subTest(finished=finished):
+                self.configure([pod(0, "Succeeded", EPOCH + 180, started=EPOCH + 200,
+                                    finished=EPOCH + finished)], now=EPOCH + 270)
+                rc, outputs, text = self.run_script(
+                    "monitor.sh", INPUT_TIMEOUT_SCOPE="execution", JOB_DEADLINE="0")
+                self.assertEqual(rc, 0, text)
+                self.assert_reported(outputs, expected, 1)
+
+    def test_execution_queue_remains_cancellable_in_both_steps(self):
+        for script in ("submit.sh", "monitor.sh"):
+            with self.subTest(script=script):
+                for marker in ("sleep-waiting", "release-sleep", "logs-started"):
+                    (self.root / marker).unlink(missing_ok=True)
+                self.configure([pod(0)], now=EPOCH + 600, block_sleep=True, block_logs=True)
+                process, output = self.start(
+                    script, INPUT_TIMEOUT_SCOPE="execution", JOB_DEADLINE="0")
+                self.wait_for("sleep-waiting", process)
+                process.send_signal(signal.SIGTERM)
+                (self.root / "release-sleep").touch()
+                rc, outputs, text = self.finish(process, output)
+                self.assertEqual(rc, 130, text)
+                self.assert_reported(outputs, "cancelled", 1)
+
+    def test_execution_scope_rejects_unsupported_master_allocation(self):
+        self.configure([pod(0), pod(1)])
+        rc, outputs, text = self.run_script(
+            "submit.sh", INPUT_TIMEOUT_SCOPE="execution", INPUT_LAUNCH_MODE="master", INPUT_NNODES="2")
+        self.assertNotEqual(rc, 0, text)
+        self.assertIn("not supported for multi-node master", text)
+        self.assertFalse(self.calls("kubectl"))
+
     def test_sigterm_finalizes_both_steps_and_reaps_log_children(self):
         for script in ("submit.sh", "monitor.sh"):
             with self.subTest(script=script):

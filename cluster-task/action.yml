@@ -46,9 +46,13 @@ inputs:
     required: false
     default: 'default'
   timeout_minutes:
-    description: 'Overall scheduling and execution budget in minutes; expiry reports timeout and triggers cleanup'
+    description: 'Budget in minutes for timeout_scope; expiry reports timeout and triggers cleanup'
     required: false
     default: '60'
+  timeout_scope:
+    description: 'overall includes scheduling; execution starts at the first worker allocation and allows unbounded queueing (each-node or single-pod mode only). Caller job/platform time limits still apply.'
+    required: false
+    default: 'overall'
   host_volumes:
     description: 'Host directory mounts in /host/path1:/container/path1,/host/path2:/container/path2 format (comma-separated; leave empty for no additional mounts). /nas_aisw and /mnt/wl_nas are mounted by default and need not be repeated; entries with the same container paths are automatically skipped.'
     required: false
@@ -350,6 +354,7 @@ runs:
         INPUT_IMAGE: ${{ inputs.image }}
         INPUT_NAMESPACE: ${{ inputs.namespace }}
         INPUT_TIMEOUT_MINUTES: ${{ inputs.timeout_minutes }}
+        INPUT_TIMEOUT_SCOPE: ${{ inputs.timeout_scope }}
         INPUT_HOST_VOLUMES: ${{ inputs.host_volumes }}
         INPUT_EXTRA_ENV: ${{ inputs.extra_env }}
         INPUT_MASTER_PORT: ${{ inputs.master_port }}
@@ -379,6 +384,8 @@ runs:
         JOB_NAME: ${{ steps.naming.outputs.job_name }}
         JOB_START_TIME: ${{ steps.submit.outputs.start_time }}
         JOB_DEADLINE: ${{ steps.submit.outputs.deadline }}
+        INPUT_TIMEOUT_MINUTES: ${{ inputs.timeout_minutes }}
+        INPUT_TIMEOUT_SCOPE: ${{ inputs.timeout_scope }}
         INPUT_LAUNCH_MODE: ${{ inputs.launch_mode }}
         MASTER_RUNTIME_DIR: ${{ steps.submit.outputs.master_runtime_dir }}
         INPUT_NAMESPACE: ${{ inputs.namespace }}

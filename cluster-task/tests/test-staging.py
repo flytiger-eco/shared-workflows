@@ -412,7 +412,7 @@ class StagingTests(unittest.TestCase):
         existing = {"nnodes", "nproc_per_node", "command", "image", "namespace", "timeout_minutes",
                     "host_volumes", "extra_env", "master_port", "cleanup_policy", "source_dir",
                     "node_selector", "container_options", "artifact_paths", "job_suffix", "dmesg_policy",
-                    "rack_policy", "rack_count"}
+                    "rack_policy", "rack_count", "timeout_scope"}
         self.assertEqual(set(self.action["inputs"]) - existing, {"launch_mode", "setup_command", "ssh_port"})
         for key, default in (("launch_mode", "each-node"), ("setup_command", ""), ("ssh_port", "2222")):
             self.assertEqual(str(self.action["inputs"][key]["default"]), default)
@@ -425,6 +425,15 @@ class StagingTests(unittest.TestCase):
             self.assertEqual(steps[name]["env"]["MASTER_RUNTIME_DIR"], "${{ steps.submit.outputs.master_runtime_dir }}")
         self.assertEqual(steps["monitor"]["env"]["JOB_DEADLINE"], "${{ steps.submit.outputs.deadline }}")
         self.assertEqual(steps["cleanup"]["if"], "always()")
+
+    def test_execution_timeout_scope_reaches_submit_and_monitor(self):
+        scope = self.action["inputs"]["timeout_scope"]
+        self.assertEqual(scope["default"], "overall")
+        self.assertIs(scope.get("required", False), False)
+        steps = {step["id"]: step for step in self.action["runs"]["steps"] if "id" in step}
+        for step in ("submit", "monitor"):
+            self.assertEqual(steps[step]["env"]["INPUT_TIMEOUT_SCOPE"], "${{ inputs.timeout_scope }}")
+            self.assertEqual(steps[step]["env"]["INPUT_TIMEOUT_MINUTES"], "${{ inputs.timeout_minutes }}")
 
     def test_rack_policy_input_is_optional_and_reaches_submission(self):
         policy = self.action["inputs"]["rack_policy"]

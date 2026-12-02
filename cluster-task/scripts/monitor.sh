@@ -11,6 +11,8 @@ if [ -z "${GITHUB_ACTION_PATH:-}" ] || [ ! -f "${GITHUB_ACTION_PATH}/action.yml"
   exit 1
 fi
 
+source "$_guard_script_dir/timeout-budget.sh"
+
 POLL_INTERVAL=30
 JOB_NAME="${JOB_NAME:?}"
 NAMESPACE="${INPUT_NAMESPACE:-default}"
@@ -96,7 +98,13 @@ fi
   _log_child=""
   trap 'kill "$_log_child" 2>/dev/null; wait "$_log_child" 2>/dev/null; exit 0' TERM INT
   while true; do
-    _remaining=$(( DEADLINE - $(date +%s) ))
+    if [ "${INPUT_TIMEOUT_SCOPE:-overall}" = execution ]; then
+      # A pending pod makes kubectl return after five seconds; once streaming,
+      # keep log draining bounded too. The parent enforces the workload deadline.
+      _remaining=$(( INPUT_TIMEOUT_MINUTES * 60 ))
+    else
+      _remaining=$(( DEADLINE - $(date +%s) ))
+    fi
     [ "$_remaining" -le 0 ] && break
     timeout --signal=TERM --kill-after=5s "${_remaining}s" \
       kubectl logs "$POD_W0" -c worker -n "$NAMESPACE" -f --pod-running-timeout=5s 2>/dev/null &
@@ -122,6 +130,7 @@ while true; do
   NOW=$(date +%s)
   ELAPSED=$(( NOW - START_TIME ))
   REQUEST_SECONDS=$(( DEADLINE - NOW ))
+  [ "$DEADLINE" -gt 0 ] || REQUEST_SECONDS=10
   if [ "$REQUEST_SECONDS" -le 0 ]; then
     FINAL_STATUS="timeout"
     REQUEST_SECONDS=$((SHUTDOWN_DEADLINE - NOW))
@@ -133,9 +142,12 @@ while true; do
     NOW=$(date +%s)
   else
     rc=$?
-    [ "$(date +%s)" -lt "$DEADLINE" ] || FINAL_STATUS="timeout"
+    if budget_expired; then FINAL_STATUS="timeout"; fi
     exit "$rc"
   fi
+  budget_start_from_pods
+  SHUTDOWN_DEADLINE=$DEADLINE
+  [ "$MASTER_MULTI" != true ] || SHUTDOWN_DEADLINE=$((DEADLINE + 10))
   if [ "$MASTER_MULTI" = true ]; then
     POD_SNAPSHOT=$(printf '%s' "$POD_SNAPSHOT" | jq --argjson deadline "$DEADLINE" --arg prefix "${JOB_NAME}-worker-" '
       .items |= map(. as $pod |
@@ -206,7 +218,7 @@ while true; do
     done < <(printf '%s' "$POD_SNAPSHOT" | jq -r --arg master "$POD_W0" '.items[] | select(.metadata.name != $master and .status.phase == "Running") | [.metadata.name, ([.status.conditions[]? | select(.type == "Ready") | .status] | first // "False")] | join("|")')
   fi
 
-  if [ "$NOW" -ge "$DEADLINE" ]; then
+  if [ "$DEADLINE" -gt 0 ] && [ "$NOW" -ge "$DEADLINE" ]; then
     FINAL_STATUS="timeout"
     SUCCEEDED=0
     FAILED=0
@@ -290,8 +302,12 @@ while true; do
     exit 0
   fi
 
-  if [ "$NOW" -ge "$DEADLINE" ]; then
-    echo "::error::Job timed out after $(( DEADLINE - START_TIME ))s across scheduling and execution"
+  if [ "$DEADLINE" -gt 0 ] && [ "$NOW" -ge "$DEADLINE" ]; then
+    if [ "${INPUT_TIMEOUT_SCOPE:-overall}" = execution ]; then
+      echo "::error::Worker execution timed out after ${INPUT_TIMEOUT_MINUTES}min; queue time excluded"
+    else
+      echo "::error::Job timed out after $(( DEADLINE - START_TIME ))s across scheduling and execution"
+    fi
     exit 0
   fi
 
@@ -301,8 +317,7 @@ while true; do
       .items[] | select(.status.phase == "Pending") |
       "  \(.metadata.name): \(.status.containerStatuses[0].state.waiting.reason // "starting") \(.status.containerStatuses[0].state.waiting.message // "")"'
   fi
-  WAIT_SECONDS=$(( DEADLINE - $(date +%s) ))
-  [ "$WAIT_SECONDS" -gt "$POLL_INTERVAL" ] && WAIT_SECONDS=$POLL_INTERVAL
+  WAIT_SECONDS=$(budget_remaining "$POLL_INTERVAL")
   if [ "$WAIT_SECONDS" -gt 0 ]; then
     sleep "$WAIT_SECONDS" &
     WAIT_PID=$!

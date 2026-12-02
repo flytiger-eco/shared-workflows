@@ -181,6 +181,7 @@ jobs:
             nnodes: 0
             cards: 1
             board: ZW-M890P
+            timeout_scope: execution
           - scenario: 890P eight cards
             nnodes: 0
             cards: 8
@@ -239,6 +240,7 @@ jobs:
           rack_count: ${{ matrix.rack_count }}
           dmesg_policy: always
           timeout_minutes: 10
+          timeout_scope: ${{ matrix.timeout_scope || 'overall' }}
           command: ${{ env.COMMAND }}
 
       - name: Check action outputs
