@@ -10,8 +10,8 @@ import sys
 from urllib.parse import quote
 
 
-ARTIFACTORY_URL = "https://pkg.flytiger-eco.com/artifactory/pypi_tmp/"
-ARTIFACTORY_STORAGE_URL = "https://pkg.flytiger-eco.com/artifactory/api/storage/pypi_tmp/"
+ARTIFACTORY_URL = "https://pkg.flytiger-eco.com/artifactory/github_generic/nightly/"
+ARTIFACTORY_STORAGE_URL = "https://pkg.flytiger-eco.com/artifactory/api/storage/github_generic/nightly/"
 PROPERTY_ENV = {
     "repo": "SOURCE_REPO",
     "commit": "SOURCE_COMMIT",
@@ -135,14 +135,18 @@ def main():
             raise ValueError("ARTIFACT_DIR must not be empty")
         paths = find_wheels(Path(artifact_dir))
         property_query = build_property_query(os.environ)
+        repository = os.environ.get("GITHUB_REPOSITORY", "").strip()
+        if not repository:
+            raise ValueError("GITHUB_REPOSITORY must not be empty")
         # Read the Shanghai time only once so all files uploaded across a minute boundary still share the same directory.
         timestamp = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d-%H%M")
-        batch_url = ARTIFACTORY_URL + timestamp + "/"
+        batch_path = quote(repository, safe="/") + "/" + timestamp + "/"
+        batch_url = ARTIFACTORY_URL + batch_path
         username = os.environ.get("RELEASE_USERNAME", "")
         token = os.environ.get("RELEASE_TOKEN", "")
         for path in paths:
             url = upload_wheel(path, batch_url, username, token)
-            storage_url = ARTIFACTORY_STORAGE_URL + timestamp + "/" + quote(path.name, safe="")
+            storage_url = ARTIFACTORY_STORAGE_URL + batch_path + quote(path.name, safe="")
             set_properties(storage_url, property_query, username, token)
             print(f"Uploaded: {url}", flush=True)
         if os.environ.get("GITHUB_OUTPUT"):
